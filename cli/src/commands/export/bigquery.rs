@@ -68,6 +68,8 @@ pub fn run_export_bigquery(args: ExportBigqueryArgs) -> Result<()> {
     // 1. Get Schema/Metadata
     println!("{}", "Reading table metadata...".dimmed());
     let engine = QueryEngine::open_path(&args.common.input)?;
+    // BigQuery schema is generated from the Hail row type at load time.
+    let row_type = engine.row_type().clone();
     let plan = std::sync::Arc::new(
         engine.parquet_plan(genohype_core::schema::PhysicalBinaryEncoding::Utf8)?,
     );
