@@ -82,7 +82,7 @@ indicatif = "0.17"
 jsonschema = { version = "0.27", default-features = false, optional = true }
 
 # Async LRU cache for cloud IO chunk caching
-moka = { version = "0.12", features = ["future"] }
+moka = { version = "0.12", features = ["future", "sync"] }
 
 # LRU Cache for the genomic client (genomic feature)
 lru = { version = "0.12", optional = true }

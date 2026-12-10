@@ -379,6 +379,73 @@ impl IndexReader {
         }
     }
 
+    /// Build a reader from already-fetched index bytes: the gzipped (or plain)
+    /// `metadata.json.gz` contents and the full `index` file. Lets callers fetch
+    /// both files concurrently with sized reads.
+    pub fn from_bytes(
+        index_dir: &str,
+        spec: &IndexSpec,
+        metadata_bytes: &[u8],
+        index_bytes: Vec<u8>,
+    ) -> Result<Self> {
+        let metadata_source = join_path(index_dir, "metadata.json.gz");
+        let metadata: IndexMetadata =
+            crate::metadata::parse_metadata_at(metadata_bytes, &metadata_source)?;
+        let compression = IndexCompression::from_spec(spec)?;
+        validate_index_metadata(&metadata, compression)?;
+        let leaf_type = ETypeParser::parse(&spec.leaf_codec.e_type)?;
+        let internal_type = ETypeParser::parse(&spec.internal_node_codec.e_type)?;
+        let node_cache = if metadata.n_keys == 0 {
+            HashMap::new()
+        } else {
+            let mut cursor = std::io::Cursor::new(index_bytes);
+            Self::load_all_nodes_from_reader(
+                &mut cursor,
+                &metadata,
+                &leaf_type,
+                &internal_type,
+                compression,
+            )?
+        };
+        Ok(IndexReader {
+            _index_dir: index_dir.to_string(),
+            metadata,
+            _leaf_type: leaf_type,
+            _internal_type: internal_type,
+            node_cache,
+        })
+    }
+
+    /// Rough estimate of the decoded in-memory size of this reader, for
+    /// byte-weighted caches.
+    pub fn estimated_size_bytes(&self) -> usize {
+        let node_bytes: usize = self
+            .node_cache
+            .values()
+            .map(|node| match node {
+                IndexNode::Leaf(leaf) => leaf
+                    .keys
+                    .iter()
+                    .map(|entry| {
+                        std::mem::size_of::<LeafEntry>()
+                            + entry.key.estimated_size_bytes()
+                            + entry.annotation.estimated_size_bytes()
+                    })
+                    .sum::<usize>(),
+                IndexNode::Internal(internal) => internal
+                    .children
+                    .iter()
+                    .map(|child| {
+                        std::mem::size_of::<crate::index::InternalEntry>()
+                            + child.first_key.estimated_size_bytes()
+                            + child.first_annotation.estimated_size_bytes()
+                    })
+                    .sum::<usize>(),
+            })
+            .sum();
+        std::mem::size_of::<Self>() + node_bytes
+    }
+
     /// Load all nodes from the index file into a cache (local path version)
     ///
     /// Index files are typically small, so we load them entirely into memory.
@@ -864,7 +931,7 @@ impl IndexReader {
 
 /// Map a contig name to its sort index in standard reference genomes.
 /// Returns None if the name doesn't match a known contig, falling back to lexicographic.
-fn contig_sort_index(name: &str) -> Option<usize> {
+pub(crate) fn contig_sort_index(name: &str) -> Option<usize> {
     // GRCh38 ordering (chr-prefixed)
     const GRCH38: &[&str] = &[
         "chr1", "chr2", "chr3", "chr4", "chr5", "chr6", "chr7", "chr8", "chr9", "chr10", "chr11",

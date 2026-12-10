@@ -143,6 +143,29 @@ impl Iterator for SortedPartitionIterator {
     }
 }
 
+/// Decode one record from a partition stream positioned at the start of the
+/// compressed block that contains it.
+///
+/// `local_offset` is the low 16 bits of the record's Hail virtual offset (the
+/// byte position inside the decompressed block). Records are framed by a
+/// presence byte; a zero byte (end of partition) decodes as `Null`.
+pub fn decode_record_at<R: std::io::Read + Send + 'static>(
+    reader: R,
+    local_offset: usize,
+    buffer_spec: &BufferSpec,
+    record_type: &EncodedType,
+) -> Result<EncodedValue> {
+    let mut buffer = BufferBuilder::from_reader(reader).build_from_spec(buffer_spec)?;
+    if local_offset > 0 {
+        let mut skipped = vec![0u8; local_offset];
+        buffer.read_exact(&mut skipped)?;
+    }
+    if !buffer.read_bool()? {
+        return Ok(EncodedValue::Null);
+    }
+    record_type.read_present_value(&mut buffer)
+}
+
 /// DataSource implementation for Hail Tables
 ///
 /// Provides read access to Hail Table format (.ht directories) using:
@@ -484,21 +507,12 @@ impl HailTableSource {
             crate::io::get_reader_with_snapshot(&part_path, self.source_snapshot.as_ref())?;
         use std::io::Seek;
         reader.seek(std::io::SeekFrom::Start(file_offset))?;
-        let mut buffer = BufferBuilder::from_reader(reader)
-            .build_from_spec(&self.rvd_spec.codec_spec.buffer_spec)?;
-
-        // Skip past the local offset within the decompressed block
-        if local_offset > 0 {
-            let mut dummy = vec![0u8; local_offset];
-            buffer.read_exact(&mut dummy)?;
-        }
-
-        // Read and decode the row
-        let row_present = buffer.read_bool()?;
-        if !row_present {
-            return Ok(EncodedValue::Null);
-        }
-        self.row_type.read_present_value(&mut buffer)
+        decode_record_at(
+            reader,
+            local_offset,
+            &self.rvd_spec.codec_spec.buffer_spec,
+            &self.row_type,
+        )
     }
 
     /// Internal method to create a partition stream
