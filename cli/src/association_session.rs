@@ -2342,7 +2342,23 @@ mod tests {
         assert!(directory.exists());
         assert!(registry.try_claim_broad_cache_clear().unwrap().is_none());
         drop(warm);
-        assert!(registry.try_claim_broad_cache_clear().unwrap().is_some());
+        // The lock is released on drop, but a child process forked by a
+        // concurrently running test can briefly inherit the descriptor (until
+        // its exec closes it), so allow a short grace period.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let claimed = loop {
+            if registry.try_claim_broad_cache_clear().unwrap().is_some() {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            claimed,
+            "broad cache clear should be claimable after warm drop"
+        );
     }
 
     #[test]
