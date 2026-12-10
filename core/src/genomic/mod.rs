@@ -1,8 +1,10 @@
 pub mod async_client;
 pub mod extract;
+pub mod phewas;
 
 pub use async_client::*;
 pub use extract::*;
+pub use phewas::*;
 
 use crate::codec::EncodedValue;
 use crate::error::Result;
