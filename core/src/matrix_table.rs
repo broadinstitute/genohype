@@ -267,7 +267,7 @@ impl LocusPartitioner {
                     return false;
                 }
                 let before = std_index(&b.start).is_some_and(|s| s < target);
-                let after = std_index(&b.end).map_or(true, |e| e > target);
+                let after = std_index(&b.end).is_none_or(|e| e > target);
                 before && after
             })
             .map(|(idx, _)| idx)
@@ -917,7 +917,7 @@ mod tests {
             field(entry, "N"),
             Some(&EncodedValue::Int32(1000 + 10 * r as i32 + c as i32))
         );
-        let sign = if c % 2 == 0 { 1.0 } else { -1.0 };
+        let sign = if c.is_multiple_of(2) { 1.0 } else { -1.0 };
         match field(entry, "BETA") {
             Some(EncodedValue::Float64(b)) => {
                 assert!((b - 0.01 * (r as f64 + 1.0) * sign).abs() < 1e-12)
