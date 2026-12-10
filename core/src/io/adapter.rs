@@ -1142,6 +1142,133 @@ fn range_read_cloud(
     Ok(bytes.to_vec())
 }
 
+/// Read `[start, end)` — or `[start, EOF)` when `end` is `None` — with a
+/// single ranged GET.
+///
+/// Intended for point reads of one record whose extent is known from an
+/// index. Unlike [`range_read`], this issues no HEAD when `snapshot` is
+/// `None`, and a bounded range that runs past EOF is clamped to the object
+/// size instead of failing (the caller over-fetches by a block allowance).
+/// With a snapshot the request is version- and ETag-pinned and the returned
+/// identity is verified, as for every other snapshot read.
+pub fn range_read_exact_or_tail(
+    path: &str,
+    start: u64,
+    end: Option<u64>,
+    snapshot: Option<&SourceSnapshot>,
+) -> Result<bytes::Bytes> {
+    if let Some(end) = end {
+        if end <= start {
+            return Err(HailError::InvalidFormat(format!(
+                "invalid byte range {start}..{end} for {path}"
+            )));
+        }
+    }
+    if is_cloud_path(path) {
+        let resolved = crate::io::resolve_object(path, snapshot)?;
+        IO_RUNTIME.block_on(get_tail_range_retrying(
+            &resolved.store,
+            &resolved.path,
+            &resolved.canonical_uri,
+            resolved.expected.as_ref(),
+            start,
+            end,
+        ))
+    } else {
+        if let Some(snapshot) = snapshot {
+            verify_local_object(path, snapshot.object(path)?)?;
+        }
+        let mut file = File::open(path)?;
+        let size = file.metadata()?.len();
+        if start >= size {
+            return Err(HailError::UnexpectedEof);
+        }
+        let end = end.map_or(size, |end| end.min(size));
+        file.seek(SeekFrom::Start(start))?;
+        let mut buf = vec![0u8; (end - start) as usize];
+        file.read_exact(&mut buf)?;
+        Ok(bytes::Bytes::from(buf))
+    }
+}
+
+/// One GET for `start..end` / `start..` with app-level retries for transient
+/// failures. Accepts a response clamped at EOF, never one that starts
+/// elsewhere or runs past the requested end.
+pub(crate) async fn get_tail_range_retrying(
+    store: &Arc<dyn ObjectStore>,
+    path: &ObjPath,
+    uri: &str,
+    expected: Option<&SourceObject>,
+    start: u64,
+    end: Option<u64>,
+) -> Result<bytes::Bytes> {
+    let start = start as usize;
+    let end = end.map(|end| end as usize);
+    let max_attempts = 4u32;
+    let mut backoff = std::time::Duration::from_millis(250);
+    for attempt in 1..=max_attempts {
+        let options = GetOptions {
+            version: expected.map(|identity| identity.version.clone()),
+            if_match: expected.map(|identity| identity.etag.clone()),
+            range: Some(match end {
+                Some(end) => GetRange::Bounded(start..end),
+                None => GetRange::Offset(start),
+            }),
+            ..Default::default()
+        };
+        let request = store.get_opts(path, options).await;
+        let (phase, body, returned) = match request {
+            Ok(result) => {
+                if let Some(expected) = expected {
+                    verify_object_meta(uri, expected, &result.meta)?;
+                }
+                let returned = result.range.clone();
+                if returned.start != start || end.is_some_and(|end| returned.end > end) {
+                    return Err(HailError::InvalidFormat(format!(
+                        "source object range mismatch for {uri}: requested {start}..{end:?}, got {returned:?}"
+                    )));
+                }
+                ("body", result.bytes().await, returned)
+            }
+            Err(error) => ("request", Err(error), start..start),
+        };
+        match body {
+            Ok(bytes) => {
+                if bytes.len() != returned.len() {
+                    return Err(HailError::InvalidFormat(format!(
+                        "source object short range for {uri}: expected {} bytes, got {}",
+                        returned.len(),
+                        bytes.len()
+                    )));
+                }
+                return Ok(bytes);
+            }
+            Err(error) => {
+                if attempt == max_attempts || !transient_range_error(&error) {
+                    return Err(HailError::ObjectStoreRangeRead {
+                        uri: uri.to_string(),
+                        range_start: start,
+                        range_end: end.unwrap_or(usize::MAX),
+                        attempts: attempt,
+                        source: error,
+                    });
+                }
+                warn!(
+                    uri,
+                    range_start = start,
+                    attempt,
+                    phase,
+                    error = %error,
+                    "transient object-store point read failed; retrying"
+                );
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+            }
+        }
+    }
+    unreachable!("point read retry loop always returns")
+}
+
 /// Read a single compressed block from a partition file
 ///
 /// This reads the block at the given file offset, including the 4-byte
@@ -1574,6 +1701,54 @@ mod tests {
         let child = "/rows/metadata.json.gz";
         let result = join_path(base, child);
         assert_eq!(result, "s3://my-bucket/data/table.ht/rows/metadata.json.gz");
+    }
+
+    #[test]
+    fn tail_range_read_bounded_clamped_and_open_ended() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = ObjPath::from("parts/part-0");
+        IO_RUNTIME
+            .block_on(store.put(&path, bytes::Bytes::from_static(b"0123456789").into()))
+            .unwrap();
+        let read = |start: u64, end: Option<u64>| {
+            IO_RUNTIME.block_on(get_tail_range_retrying(
+                &store,
+                &path,
+                "gs://b/parts/part-0",
+                None,
+                start,
+                end,
+            ))
+        };
+        assert_eq!(&read(2, Some(5)).unwrap()[..], b"234");
+        // Past EOF: clamped to the object, not an error.
+        assert_eq!(&read(7, Some(70_000)).unwrap()[..], b"789");
+        // Open-ended: to EOF without knowing the size.
+        assert_eq!(&read(4, None).unwrap()[..], b"456789");
+        // Start past EOF is an error.
+        assert!(read(10, None).is_err());
+    }
+
+    #[test]
+    fn local_range_read_exact_or_tail_matches_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("obj");
+        std::fs::write(&file, b"abcdefgh").unwrap();
+        let path = file.to_str().unwrap();
+        assert_eq!(
+            &range_read_exact_or_tail(path, 1, Some(3), None).unwrap()[..],
+            b"bc"
+        );
+        assert_eq!(
+            &range_read_exact_or_tail(path, 5, Some(100), None).unwrap()[..],
+            b"fgh"
+        );
+        assert_eq!(
+            &range_read_exact_or_tail(path, 6, None, None).unwrap()[..],
+            b"gh"
+        );
+        assert!(range_read_exact_or_tail(path, 8, None, None).is_err());
+        assert!(range_read_exact_or_tail(path, 3, Some(3), None).is_err());
     }
 
     #[test]
