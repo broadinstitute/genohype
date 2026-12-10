@@ -106,6 +106,16 @@ pub struct IndexSpec {
 
     #[serde(rename = "_annotationType")]
     pub annotation_type: String,
+
+    /// Matrix-table entries components share the rows index and record their
+    /// own record offset in a leaf-annotation field (Hail's `_offsetField`,
+    /// `entries_offset` for MatrixTables). Absent for plain tables.
+    #[serde(
+        rename = "_offsetField",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub offset_field: Option<String>,
 }
 
 /// Codec specification with encoding type and buffer spec
@@ -537,5 +547,34 @@ mod tests {
         assert_eq!(metadata.hail_version, "0.2.137-733ac4ccd943");
         assert_eq!(metadata.references_rel_path, "references");
         assert_eq!(metadata.partition_counts(), Some(vec![2]));
+    }
+
+    #[test]
+    fn index_spec_offset_field_parses_for_mt_entries_and_defaults_for_tables() {
+        let entries = RVDComponentSpec::from_file(
+            "tests/fixtures/tiny-phewas.mt/entries/rows/metadata.json.gz",
+        )
+        .unwrap();
+        let spec = entries.index_spec.expect("MT entries are indexed");
+        assert_eq!(spec.offset_field.as_deref(), Some("entries_offset"));
+        assert_eq!(spec.rel_path, "../../index");
+        assert!(entries.key.is_empty());
+
+        let rows =
+            RVDComponentSpec::from_file("tests/fixtures/tiny-phewas.mt/rows/rows/metadata.json.gz")
+                .unwrap();
+        assert_eq!(rows.index_spec.unwrap().offset_field, None);
+
+        let table =
+            RVDComponentSpec::from_file("tests/fixtures/tiny-keyed.ht/rows/metadata.json.gz")
+                .unwrap();
+        assert_eq!(table.index_spec.unwrap().offset_field, None);
+
+        let json = br#"{"name":"IndexSpec2","_relPath":"../../index",
+            "_leafCodec":{"name":"TypedCodecSpec","_eType":"E","_vType":"V","_bufferSpec":{"name":"StreamBlockBufferSpec"}},
+            "_internalNodeCodec":{"name":"TypedCodecSpec","_eType":"E","_vType":"V","_bufferSpec":{"name":"StreamBlockBufferSpec"}},
+            "_keyType":"Struct{}","_annotationType":"Struct{entries_offset:Int64}","_offsetField":"entries_offset"}"#;
+        let spec: IndexSpec = serde_json::from_slice(json).unwrap();
+        assert_eq!(spec.offset_field.as_deref(), Some("entries_offset"));
     }
 }

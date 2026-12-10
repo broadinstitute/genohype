@@ -1,8 +1,8 @@
 //! Index reader for B-tree index files
 
 use crate::buffer::{InputBuffer, LEB128Buffer};
-use crate::codec::{ETypeParser, EncodedType};
-use crate::index::{IndexMetadata, IndexNode, InternalNode, LeafNode};
+use crate::codec::{ETypeParser, EncodedType, EncodedValue};
+use crate::index::{IndexMetadata, IndexNode, InternalNode, LeafEntry, LeafNode};
 use crate::io::join_path;
 use crate::metadata::{BufferSpec, CacheOptions, CodecSpec, IndexSpec, MetadataCache};
 use crate::HailError;
@@ -180,6 +180,45 @@ fn unsupported_index_stack(context: &str, actual: &BufferSpec) -> HailError {
         "unsupported Hail index buffer stack at {context}: found {}",
         buffer_spec_name(actual)
     ))
+}
+
+/// Bound on the record that follows a looked-up key: either the next leaf
+/// entry or the first record of the next subtree (from an internal node).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NextBound {
+    /// Virtual offset of the following record in the indexed component.
+    pub offset: i64,
+    /// Leaf annotation of the following record (e.g. `{entries_offset}`).
+    pub annotation: EncodedValue,
+}
+
+/// Result of [`IndexReader::lookup_entry`].
+#[derive(Debug, Clone)]
+pub struct IndexHit {
+    /// The matching leaf entry, including its annotation.
+    pub entry: LeafEntry,
+    /// Bound for the following record; `None` for the last key in the index.
+    pub next: Option<NextBound>,
+}
+
+/// Read an `Int64` offset stored in an index annotation struct (Hail's
+/// `_offsetField`, e.g. `entries_offset`). Returns `None` when the field is
+/// absent, missing or not an integer.
+pub fn annotation_offset(annotation: &EncodedValue, field: &str) -> Option<i64> {
+    match annotation {
+        EncodedValue::Struct(fields) => fields.iter().find_map(|(name, value)| {
+            if name == field {
+                match value {
+                    EncodedValue::Int64(v) => Some(*v),
+                    EncodedValue::Int32(v) => Some(*v as i64),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    }
 }
 
 /// Index reader for Hail B-tree indexes
@@ -606,7 +645,75 @@ impl IndexReader {
     /// Returns the byte offset in the partition data file where the row
     /// with the given key can be found, or None if the key doesn't exist.
     pub fn lookup(&self, key: &crate::codec::EncodedValue) -> Result<Option<i64>> {
-        self.lower_bound(key, self.metadata.height - 1, self.metadata.root_offset)
+        Ok(self.lookup_entry(key)?.map(|hit| hit.entry.offset))
+    }
+
+    /// Point lookup returning the full leaf entry (key, record offset and
+    /// annotation) plus a bound for the record that follows it.
+    ///
+    /// The successor is the next leaf entry in the same leaf or, for the last
+    /// entry of a leaf, the first record of the next subtree (taken from the
+    /// deepest ancestor that has a right sibling). `next` is `None` only for
+    /// the last key of the index. An empty index returns `Ok(None)`.
+    pub fn lookup_entry(&self, key: &crate::codec::EncodedValue) -> Result<Option<IndexHit>> {
+        if self.metadata.n_keys == 0 {
+            return Ok(None);
+        }
+        let mut offset = self.metadata.root_offset;
+        let mut next: Option<NextBound> = None;
+        for _level in (1..self.metadata.height).rev() {
+            let internal = match self.read_node(offset)? {
+                IndexNode::Internal(internal) => internal,
+                IndexNode::Leaf(_) => {
+                    return Err(HailError::Codec(
+                        "Expected internal node at non-zero level".to_string(),
+                    ))
+                }
+            };
+            if internal.children.is_empty() {
+                return Ok(None);
+            }
+            let mut child_idx = 0;
+            for (i, entry) in internal.children.iter().enumerate() {
+                if Self::key_less_or_equal(&entry.first_key, key) {
+                    child_idx = i;
+                } else {
+                    break;
+                }
+            }
+            if let Some(sibling) = internal.children.get(child_idx + 1) {
+                next = Some(NextBound {
+                    offset: sibling.first_record_offset,
+                    annotation: sibling.first_annotation.clone(),
+                });
+            }
+            offset = internal.children[child_idx].index_file_offset as u64;
+        }
+        let leaf = match self.read_node(offset)? {
+            IndexNode::Leaf(leaf) => leaf,
+            IndexNode::Internal(_) => {
+                return Err(HailError::Codec(
+                    "Expected leaf node at level 0".to_string(),
+                ))
+            }
+        };
+        let Some(position) = leaf
+            .keys
+            .iter()
+            .position(|entry| Self::keys_equal(&entry.key, key))
+        else {
+            return Ok(None);
+        };
+        if let Some(following) = leaf.keys.get(position + 1) {
+            next = Some(NextBound {
+                offset: following.offset,
+                annotation: following.annotation.clone(),
+            });
+        }
+        Ok(Some(IndexHit {
+            entry: leaf.keys[position].clone(),
+            next,
+        }))
     }
 
     /// Seek to the lower bound of a key in the index
@@ -681,59 +788,6 @@ impl IndexReader {
                         }
                         Err(e) => Err(e),
                     }
-                }
-                _ => Err(HailError::Codec(
-                    "Expected internal node at non-zero level".to_string(),
-                )),
-            }
-        }
-    }
-
-    /// Binary search for a key in the B-tree (recursive)
-    ///
-    /// This implements the lower_bound algorithm from Hail's IndexReader.scala
-    fn lower_bound(
-        &self,
-        key: &crate::codec::EncodedValue,
-        level: u32,
-        offset: u64,
-    ) -> Result<Option<i64>> {
-        let node = self.read_node(offset)?;
-
-        if level == 0 {
-            // We're at a leaf node
-            match node {
-                IndexNode::Leaf(leaf) => {
-                    // Binary search for the key in the leaf
-                    for entry in &leaf.keys {
-                        if Self::keys_equal(&entry.key, key) {
-                            return Ok(Some(entry.offset));
-                        }
-                    }
-                    Ok(None)
-                }
-                _ => Err(HailError::Codec(
-                    "Expected leaf node at level 0".to_string(),
-                )),
-            }
-        } else {
-            // We're at an internal node
-            match node {
-                IndexNode::Internal(internal) => {
-                    // Find the correct child to descend into
-                    // We want the last child whose first_key <= query_key
-                    let mut child_idx = 0;
-                    for (i, entry) in internal.children.iter().enumerate() {
-                        if Self::key_less_or_equal(&entry.first_key, key) {
-                            child_idx = i;
-                        } else {
-                            break;
-                        }
-                    }
-
-                    // Recurse into the child
-                    let child_offset = internal.children[child_idx].index_file_offset as u64;
-                    self.lower_bound(key, level - 1, child_offset)
                 }
                 _ => Err(HailError::Codec(
                     "Expected internal node at non-zero level".to_string(),
@@ -1042,6 +1096,132 @@ mod tests {
         assert_eq!(root.children[1].index_file_offset as u64, second_local);
     }
 
+    fn ann(offset: i64) -> EncodedValue {
+        EncodedValue::Struct(vec![(
+            "entries_offset".to_string(),
+            EncodedValue::Int64(offset),
+        )])
+    }
+
+    fn leaf_entry(k: i32) -> LeafEntry {
+        LeafEntry {
+            key: key_value(k),
+            offset: 1000 + k as i64,
+            annotation: ann(2000 + k as i64),
+        }
+    }
+
+    /// Height-2 index: root internal node at 0 with two leaves (keys 1,2 and 3,4).
+    fn two_leaf_reader() -> IndexReader {
+        let mut node_cache = HashMap::new();
+        let internal_entry = |leaf_offset: i64, first: i32| crate::index::InternalEntry {
+            index_file_offset: leaf_offset,
+            first_idx: (first - 1) as i64,
+            first_key: key_value(first),
+            first_record_offset: 1000 + first as i64,
+            first_annotation: ann(2000 + first as i64),
+        };
+        node_cache.insert(
+            0,
+            IndexNode::Internal(InternalNode {
+                children: vec![internal_entry(10, 1), internal_entry(20, 3)],
+            }),
+        );
+        node_cache.insert(
+            10,
+            IndexNode::Leaf(LeafNode {
+                first_idx: 0,
+                keys: vec![leaf_entry(1), leaf_entry(2)],
+            }),
+        );
+        node_cache.insert(
+            20,
+            IndexNode::Leaf(LeafNode {
+                first_idx: 2,
+                keys: vec![leaf_entry(3), leaf_entry(4)],
+            }),
+        );
+        let mut metadata = test_index_metadata(INDEX_FILE_VERSION_1_2_0, 0, 2);
+        metadata.n_keys = 4;
+        IndexReader {
+            _index_dir: "synthetic".to_string(),
+            metadata,
+            _leaf_type: EncodedType::EBoolean { required: true },
+            _internal_type: EncodedType::EBoolean { required: true },
+            node_cache,
+        }
+    }
+
+    #[test]
+    fn lookup_entry_returns_annotation_and_successor_across_leaf_boundary() {
+        let reader = two_leaf_reader();
+
+        let hit = reader.lookup_entry(&key_value(1)).unwrap().unwrap();
+        assert_eq!(hit.entry.offset, 1001);
+        assert_eq!(
+            annotation_offset(&hit.entry.annotation, "entries_offset"),
+            Some(2001)
+        );
+        let next = hit.next.unwrap();
+        assert_eq!(
+            (
+                next.offset,
+                annotation_offset(&next.annotation, "entries_offset")
+            ),
+            (1002, Some(2002))
+        );
+
+        // Last key of the first leaf: successor is the first record of the next leaf,
+        // taken from the parent's next child.
+        let hit = reader.lookup_entry(&key_value(2)).unwrap().unwrap();
+        let next = hit.next.unwrap();
+        assert_eq!(next.offset, 1003);
+        assert_eq!(
+            annotation_offset(&next.annotation, "entries_offset"),
+            Some(2003)
+        );
+
+        let hit = reader.lookup_entry(&key_value(3)).unwrap().unwrap();
+        assert_eq!(hit.next.unwrap().offset, 1004);
+
+        // Last key overall has no successor.
+        let hit = reader.lookup_entry(&key_value(4)).unwrap().unwrap();
+        assert_eq!(hit.entry.offset, 1004);
+        assert!(hit.next.is_none());
+
+        assert!(reader.lookup_entry(&key_value(5)).unwrap().is_none());
+        assert!(reader.lookup_entry(&key_value(0)).unwrap().is_none());
+        // lookup() is a thin wrapper.
+        assert_eq!(reader.lookup(&key_value(3)).unwrap(), Some(1003));
+        assert_eq!(reader.lookup(&key_value(7)).unwrap(), None);
+    }
+
+    #[test]
+    fn lookup_entry_on_empty_index_returns_none() {
+        let mut reader = two_leaf_reader();
+        reader.metadata.n_keys = 0;
+        reader.node_cache.clear();
+        assert!(reader.lookup_entry(&key_value(1)).unwrap().is_none());
+        assert!(reader.lookup(&key_value(1)).unwrap().is_none());
+    }
+
+    #[test]
+    fn annotation_offset_reads_named_int64_field() {
+        assert_eq!(annotation_offset(&ann(7), "entries_offset"), Some(7));
+        assert_eq!(annotation_offset(&ann(7), "other"), None);
+        assert_eq!(
+            annotation_offset(
+                &EncodedValue::Struct(vec![("entries_offset".to_string(), EncodedValue::Null)]),
+                "entries_offset"
+            ),
+            None
+        );
+        assert_eq!(
+            annotation_offset(&EncodedValue::Null, "entries_offset"),
+            None
+        );
+    }
+
     #[test]
     fn test_compare_encoded_values_contig_ordering() {
         // Genomic ordering: chr2 < chr17 (not lexicographic where "chr17" < "chr2")
@@ -1160,6 +1340,7 @@ mod tests {
             },
             key_type: "Struct{locus:Locus(GRCh38),alleles:Array[String]}".to_string(),
             annotation_type: "Struct{}".to_string(),
+            offset_field: None,
         };
 
         let reader = IndexReader::new(idx_dir, &spec).expect("Failed to load index");
