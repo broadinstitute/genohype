@@ -416,6 +416,20 @@ impl IndexReader {
         })
     }
 
+    /// All leaf entries in key order.
+    pub fn leaf_entries(&self) -> Vec<&LeafEntry> {
+        let mut leaves: Vec<&LeafNode> = self
+            .node_cache
+            .values()
+            .filter_map(|node| match node {
+                IndexNode::Leaf(leaf) => Some(leaf),
+                IndexNode::Internal(_) => None,
+            })
+            .collect();
+        leaves.sort_by_key(|leaf| leaf.first_idx);
+        leaves.iter().flat_map(|leaf| leaf.keys.iter()).collect()
+    }
+
     /// Rough estimate of the decoded in-memory size of this reader, for
     /// byte-weighted caches.
     pub fn estimated_size_bytes(&self) -> usize {

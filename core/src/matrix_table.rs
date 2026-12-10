@@ -691,6 +691,29 @@ impl MatrixTableSource {
         Ok(candidates)
     }
 
+    /// Partitions that may hold `key` (bounds contain it and the partition
+    /// is not known to be empty). Pure metadata, no I/O.
+    pub fn partitions_for_key(&self, key: &EncodedValue) -> Result<Vec<usize>> {
+        self.candidate_partitions(key)
+    }
+
+    /// Row keys stored in one partition, in order (loads that partition's
+    /// index through the cache). Diagnostic / sampling helper.
+    pub fn partition_keys(&self, partition: usize) -> Result<Vec<EncodedValue>> {
+        if partition >= self.part_files.len() {
+            return Err(HailError::InvalidFormat(format!(
+                "partition {partition} out of range ({} partitions)",
+                self.part_files.len()
+            )));
+        }
+        Ok(self
+            .index_reader(partition)?
+            .leaf_entries()
+            .into_iter()
+            .map(|entry| entry.key.clone())
+            .collect())
+    }
+
     fn index_reader(&self, partition: usize) -> Result<Arc<IndexReader>> {
         self.index_cache
             .try_get_with(partition, || {
@@ -1097,6 +1120,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(mt.index_reader_loads(), 1);
+    }
+
+    #[test]
+    fn fixture_partition_keys_in_order() {
+        let mt = open_fixture();
+        let keys = mt.partition_keys(1).unwrap();
+        let expected: Vec<_> = FIXTURE_ROWS[2..6]
+            .iter()
+            .map(|(c, p, a, _)| key(c, *p, a[0], a[1]))
+            .collect();
+        assert_eq!(keys, expected);
+        assert_eq!(mt.partitions_for_key(&expected[3]).unwrap(), vec![1]);
+        assert!(mt.partition_keys(2).unwrap().is_empty());
+        assert!(mt.partition_keys(9).is_err());
     }
 
     #[test]
