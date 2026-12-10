@@ -36,7 +36,7 @@ pub use adapter::get_gcs_client;
 pub use adapter::{
     get_file_size, get_file_size_with_snapshot, get_prefetch_depth, get_reader,
     get_reader_with_snapshot, is_cloud_path, join_path, range_read, range_read_with_snapshot,
-    read_single_block, set_prefetch_depth, BoxedReader, CloudReader, MmapReader,
+    read_single_block, resolve_rel_path, set_prefetch_depth, BoxedReader, CloudReader, MmapReader,
     PrefetchingCloudReader,
 };
 #[cfg(feature = "gcp")]

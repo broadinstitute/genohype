@@ -994,6 +994,83 @@ pub fn join_path(base: &str, child: &str) -> String {
     }
 }
 
+/// Resolve a Hail-style relative path (e.g. an index spec's `_relPath`) against
+/// the directory it is relative to.
+///
+/// Hail writes relative paths such as `../index` (tables, relative to `rows/`)
+/// and `../../index` (matrix tables, relative to `rows/rows/`). `..` segments
+/// pop one directory each. Resolution never escapes the bucket/authority of a
+/// cloud URL or the root of a local path; such paths are rejected, as are
+/// absolute or URL-shaped relative paths.
+pub fn resolve_rel_path(base_dir: &str, rel: &str) -> Result<String> {
+    let invalid = |reason: &str| {
+        HailError::InvalidFormat(format!(
+            "cannot resolve relative path {rel:?} against {base_dir:?}: {reason}"
+        ))
+    };
+    if rel.is_empty()
+        || rel.contains('\\')
+        || rel.contains("://")
+        || rel.starts_with('/')
+        || rel.contains('?')
+        || rel.contains('#')
+    {
+        return Err(invalid("unsafe relative path"));
+    }
+
+    if is_cloud_path(base_dir) {
+        let (scheme, rest) = base_dir
+            .split_once("://")
+            .ok_or_else(|| invalid("malformed URL"))?;
+        let (authority, path) = match rest.split_once('/') {
+            Some((authority, path)) => (authority, path),
+            None => (rest, ""),
+        };
+        if authority.is_empty() {
+            return Err(invalid("URL has no bucket/authority"));
+        }
+        let mut pieces: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        for piece in rel.split('/') {
+            match piece {
+                "" | "." => {}
+                ".." => {
+                    if pieces.pop().is_none() {
+                        return Err(invalid("escapes the bucket root"));
+                    }
+                }
+                normal => pieces.push(normal),
+            }
+        }
+        if pieces.is_empty() {
+            return Err(invalid("resolves to the bucket root"));
+        }
+        Ok(format!("{scheme}://{authority}/{}", pieces.join("/")))
+    } else {
+        use std::path::{Component, Path, PathBuf};
+        let mut components: Vec<Component<'_>> = Path::new(base_dir).components().collect();
+        for component in Path::new(rel).components() {
+            match component {
+                Component::Normal(_) => components.push(component),
+                Component::CurDir => {}
+                Component::ParentDir => match components.last() {
+                    Some(Component::Normal(_)) => {
+                        components.pop();
+                    }
+                    _ => return Err(invalid("escapes the base directory")),
+                },
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(invalid("unsafe relative path"))
+                }
+            }
+        }
+        let resolved: PathBuf = components.iter().collect();
+        if resolved.as_os_str().is_empty() {
+            return Err(invalid("resolves to an empty path"));
+        }
+        Ok(resolved.to_string_lossy().to_string())
+    }
+}
+
 /// Check if a path is a cloud URL
 pub fn is_cloud_path(path: &str) -> bool {
     path.starts_with("gs://")
@@ -1497,6 +1574,51 @@ mod tests {
         let child = "/rows/metadata.json.gz";
         let result = join_path(base, child);
         assert_eq!(result, "s3://my-bucket/data/table.ht/rows/metadata.json.gz");
+    }
+
+    #[test]
+    fn resolve_rel_path_table_and_matrix_table_layouts() {
+        // Tables: index relative to rows/.
+        assert_eq!(
+            resolve_rel_path("gs://b/data/t.ht/rows", "../index").unwrap(),
+            "gs://b/data/t.ht/index"
+        );
+        // Matrix tables: index relative to rows/rows and entries/rows.
+        assert_eq!(
+            resolve_rel_path("gs://b/data/m.mt/rows/rows", "../../index").unwrap(),
+            "gs://b/data/m.mt/index"
+        );
+        assert_eq!(
+            resolve_rel_path("gs://b/data/m.mt/entries/rows/", "../../index").unwrap(),
+            "gs://b/data/m.mt/index"
+        );
+        assert_eq!(
+            resolve_rel_path("s3://b/m.mt/rows/rows", "./../../index/").unwrap(),
+            "s3://b/m.mt/index"
+        );
+        assert_eq!(
+            resolve_rel_path("/data/t.ht/rows", "../index").unwrap(),
+            std::path::Path::new("/data/t.ht/index")
+                .to_string_lossy()
+                .to_string()
+        );
+        assert_eq!(
+            resolve_rel_path("tests/fixtures/x.mt/rows/rows", "../../index").unwrap(),
+            std::path::Path::new("tests/fixtures/x.mt/index")
+                .to_string_lossy()
+                .to_string()
+        );
+    }
+
+    #[test]
+    fn resolve_rel_path_rejects_escape_and_unsafe_paths() {
+        assert!(resolve_rel_path("gs://b/t.ht", "../../index").is_err());
+        assert!(resolve_rel_path("gs://b/t.ht", "..").is_err());
+        assert!(resolve_rel_path("gs://b/t.ht/rows", "/index").is_err());
+        assert!(resolve_rel_path("gs://b/t.ht/rows", "gs://other/index").is_err());
+        assert!(resolve_rel_path("gs://b/t.ht/rows", "").is_err());
+        assert!(resolve_rel_path("/t.ht/rows", "../../../index").is_err());
+        assert!(resolve_rel_path("rows", "../../index").is_err());
     }
 
     #[test]

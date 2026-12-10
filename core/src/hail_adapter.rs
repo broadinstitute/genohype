@@ -6,7 +6,7 @@ use crate::buffer::{BlockMap, BufferBuilder, InputBuffer};
 use crate::codec::{ETypeParser, EncodedType, EncodedValue};
 use crate::datasource::DataSource;
 use crate::index::IndexReader;
-use crate::io::join_path;
+use crate::io::{join_path, resolve_rel_path};
 use crate::metadata::{BufferSpec, CacheOptions, MetadataCache, RVDComponentSpec, TableMetadata};
 use crate::projection::ProjectionTree;
 use crate::query::{
@@ -433,8 +433,7 @@ impl HailTableSource {
         // Index directory is named like the partition file but with .idx extension
         // e.g., part-0-xxx -> part-0-xxx.idx
         let index_dir_name = format!("{}.idx", part_file);
-        let index_rel_path = index_spec.rel_path.trim_start_matches("../");
-        let index_base = join_path(&self.table_path, index_rel_path);
+        let index_base = resolve_rel_path(&self.rows_path, &index_spec.rel_path)?;
         let index_path = join_path(&index_base, &index_dir_name);
 
         let reader = Arc::new(IndexReader::new_from_path_cached_with_snapshot(
@@ -679,8 +678,7 @@ impl DataSource for HailTableSource {
 
         // Fallback: fetch each partition's index metadata (slow for remote tables)
         let index_spec = self.rvd_spec.index_spec.as_ref()?;
-        let index_rel_path = index_spec.rel_path.trim_start_matches("../");
-        let index_base = join_path(&self.table_path, index_rel_path);
+        let index_base = resolve_rel_path(&self.rows_path, &index_spec.rel_path).ok()?;
 
         let total: usize = self
             .rvd_spec
@@ -744,7 +742,6 @@ impl DataSource for HailTableSource {
         let has_index = self.rvd_spec.index_spec.is_some() && !self.index_uses_lz4hc();
         let index_readers = self.index_readers.clone();
         let block_maps = self.block_maps.clone();
-        let table_path = self.table_path.clone();
         let index_spec = self.rvd_spec.index_spec.clone();
         let key_fields = self.rvd_spec.key.clone();
         let metadata_cache = self.metadata_cache.clone();
@@ -786,8 +783,7 @@ impl DataSource for HailTableSource {
                     .ok_or_else(|| HailError::Index("Table does not have an index".to_string()))?;
                 let part_file = &part_files[partition_idx];
                 let index_dir_name = format!("{}.idx", part_file);
-                let index_rel_path = spec.rel_path.trim_start_matches("../");
-                let index_base = join_path(&table_path, index_rel_path);
+                let index_base = resolve_rel_path(&rows_path, &spec.rel_path)?;
                 let index_path = join_path(&index_base, &index_dir_name);
                 let reader = Arc::new(IndexReader::new_from_path_cached_with_snapshot(
                     &index_path,
@@ -962,7 +958,6 @@ impl DataSource for HailTableSource {
         let ranges = ranges.to_vec();
         let has_index = self.rvd_spec.index_spec.is_some() && !self.index_uses_lz4hc();
         let index_readers = self.index_readers.clone();
-        let table_path = self.table_path.clone();
         let index_spec = self.rvd_spec.index_spec.clone();
         let key_fields = self.rvd_spec.key.clone();
         let metadata_cache = self.metadata_cache.clone();
@@ -999,8 +994,7 @@ impl DataSource for HailTableSource {
                     .ok_or_else(|| HailError::Index("Table does not have an index".to_string()))?;
                 let part_file = &part_files[partition_idx];
                 let index_dir_name = format!("{}.idx", part_file);
-                let index_rel_path = spec.rel_path.trim_start_matches("../");
-                let index_base = join_path(&table_path, index_rel_path);
+                let index_base = resolve_rel_path(&rows_path, &spec.rel_path)?;
                 let index_path = join_path(&index_base, &index_dir_name);
                 let reader = Arc::new(IndexReader::new_from_path_cached_with_snapshot(
                     &index_path,
