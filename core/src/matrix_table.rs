@@ -82,6 +82,64 @@ pub fn record_byte_range(
     (start, end)
 }
 
+/// Extra bytes fetched past the original bound when a bounded record read
+/// turned out to be too short.
+const SHORT_READ_RETRY_EXTRA: u64 = 8 * 1024 * 1024;
+
+/// Whether a decode error means the input ran out (as opposed to corrupt or
+/// undecodable data).
+fn is_short_read_error(error: &HailError) -> bool {
+    match error {
+        HailError::UnexpectedEof => true,
+        HailError::Io(io) => io.kind() == std::io::ErrorKind::UnexpectedEof,
+        HailError::InvalidFormat(message) => message.starts_with("truncated StreamBlock"),
+        _ => false,
+    }
+}
+
+/// Fetch the byte range for one record and decode it.
+///
+/// A bounded fetch is retried once — with a window extended by
+/// [`SHORT_READ_RETRY_EXTRA`], never to EOF — only when decoding ran out of
+/// input *and* the first fetch returned the full window (so more bytes
+/// exist). Any other decode error propagates immediately. Records without a
+/// successor are fetched to EOF in the first place.
+fn fetch_and_decode_record<F>(
+    mut fetch: F,
+    source: &str,
+    record_vo: i64,
+    next_vo: Option<i64>,
+    allowance: u64,
+    buffer_spec: &BufferSpec,
+    record_type: &EncodedType,
+) -> Result<EncodedValue>
+where
+    F: FnMut(u64, Option<u64>) -> Result<bytes::Bytes>,
+{
+    let (start, end) = record_byte_range(record_vo, next_vo, allowance);
+    let local = (record_vo as u64 & 0xFFFF) as usize;
+    let bytes = fetch(start, end)?;
+    let fetched = bytes.len() as u64;
+    let error = match decode_record_at(std::io::Cursor::new(bytes), local, buffer_spec, record_type)
+    {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let Some(end) = end else {
+        return Err(error);
+    };
+    if !is_short_read_error(&error) || fetched < end - start {
+        return Err(error);
+    }
+    let retry_end = end + SHORT_READ_RETRY_EXTRA;
+    warn!(
+        source, start, end, retry_end, %error,
+        "bounded MatrixTable record read was too short; retrying with a larger window"
+    );
+    let bytes = fetch(start, Some(retry_end))?;
+    decode_record_at(std::io::Cursor::new(bytes), local, buffer_spec, record_type)
+}
+
 /// One position in Hail's row-key order: contig rank (from bound order),
 /// position, and optionally alleles (only when a bound includes them).
 #[derive(Debug, Clone, PartialEq)]
@@ -775,31 +833,15 @@ impl MatrixTableSource {
             &join_path(&component.dir, "parts"),
             &self.part_files[partition],
         );
-        let (start, end) = record_byte_range(record_vo, next_vo, self.block_allowance);
-        let local = (record_vo as u64 & 0xFFFF) as usize;
-        let bytes = range_read_exact_or_tail(&part_path, start, end, None)?;
-        match decode_record_at(
-            std::io::Cursor::new(bytes),
-            local,
+        fetch_and_decode_record(
+            |start, end| range_read_exact_or_tail(&part_path, start, end, None),
+            &part_path,
+            record_vo,
+            next_vo,
+            self.block_allowance,
             &component.buffer_spec,
             &component.record_type,
-        ) {
-            Ok(value) => Ok(value),
-            Err(error) if end.is_some() => {
-                warn!(
-                    part = %part_path, start, ?end, %error,
-                    "bounded MatrixTable record read was insufficient; retrying to EOF"
-                );
-                let bytes = range_read_exact_or_tail(&part_path, start, None, None)?;
-                decode_record_at(
-                    std::io::Cursor::new(bytes),
-                    local,
-                    &component.buffer_spec,
-                    &component.record_type,
-                )
-            }
-            Err(error) => Err(error),
-        }
+        )
     }
 
     fn unwrap_entries(&self, record: EncodedValue) -> Result<Vec<EncodedValue>> {
@@ -1003,6 +1045,135 @@ mod tests {
         let p = LocusPartitioner::from_bounds(&b).unwrap();
         // Unknown contig with no ranked contigs at all: not placeable.
         assert!(p.find("chr1", 5, None).is_empty());
+    }
+
+    type FetchLog = std::rc::Rc<std::cell::RefCell<Vec<(u64, Option<u64>)>>>;
+
+    /// Fetch closure over an in-memory object store that records each range.
+    fn recording_fetch(
+        data: Vec<u8>,
+    ) -> (
+        impl FnMut(u64, Option<u64>) -> Result<bytes::Bytes>,
+        FetchLog,
+    ) {
+        use object_store::{memory::InMemory, path::Path as ObjPath, ObjectStore};
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let obj = ObjPath::from("part");
+        crate::io::adapter::IO_RUNTIME
+            .block_on(store.put(&obj, bytes::Bytes::from(data).into()))
+            .unwrap();
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = calls.clone();
+        let fetch = move |start: u64, end: Option<u64>| {
+            log.borrow_mut().push((start, end));
+            crate::io::adapter::IO_RUNTIME.block_on(crate::io::adapter::get_tail_range_retrying(
+                &store,
+                &obj,
+                "gs://test/part",
+                None,
+                start,
+                end,
+            ))
+        };
+        (fetch, calls)
+    }
+
+    fn zstd_spec() -> BufferSpec {
+        BufferSpec::LEB128 {
+            child: Box::new(BufferSpec::Blocking {
+                block_size: 65_536,
+                child: Box::new(BufferSpec::ZstdBlock {
+                    block_size: 65_536,
+                    child: Box::new(BufferSpec::StreamBlock),
+                }),
+            }),
+        }
+    }
+
+    /// A StreamBlock-framed zstd block holding `payload`.
+    fn framed_block(payload: &[u8]) -> Vec<u8> {
+        let compressed = zstd::encode_all(payload, 3).unwrap();
+        let mut block = Vec::new();
+        block.extend_from_slice(&((4 + compressed.len()) as u32).to_le_bytes());
+        block.extend_from_slice(&(payload.len() as i32).to_le_bytes());
+        block.extend_from_slice(&compressed);
+        block
+    }
+
+    #[test]
+    fn non_eof_decode_error_does_not_retry() {
+        // A block whose compressed payload is garbage: a codec error, not EOF.
+        let mut data = vec![];
+        data.extend_from_slice(&12u32.to_le_bytes());
+        data.extend_from_slice(&100i32.to_le_bytes());
+        data.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0]);
+        data.extend(std::iter::repeat_n(0u8, 4096));
+        let (fetch, calls) = recording_fetch(data);
+        let error = fetch_and_decode_record(
+            fetch,
+            "test",
+            0,
+            Some(1000 << 16),
+            70_000,
+            &zstd_spec(),
+            &EncodedType::EInt64 { required: true },
+        )
+        .unwrap_err();
+        assert!(!is_short_read_error(&error), "{error}");
+        assert_eq!(*calls.borrow(), vec![(0, Some(1000))]);
+    }
+
+    #[test]
+    fn short_bounded_read_retries_once_with_bounded_window() {
+        // Record (present byte + Int64) split across two blocks; the (wrong)
+        // successor bound points at the start of the second block, so the
+        // first window holds only the first block.
+        let first = framed_block(&[1u8]); // presence byte only
+        let second = framed_block(&42i64.to_le_bytes());
+        let first_len = first.len() as u64;
+        let mut data = first;
+        data.extend_from_slice(&second);
+        data.extend(std::iter::repeat_n(0u8, 64)); // more file after
+        let (fetch, calls) = recording_fetch(data);
+        let value = fetch_and_decode_record(
+            fetch,
+            "test",
+            0,
+            Some((first_len << 16) as i64),
+            70_000,
+            &zstd_spec(),
+            &EncodedType::EInt64 { required: true },
+        )
+        .unwrap();
+        assert_eq!(value, EncodedValue::Int64(42));
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                (0, Some(first_len)),
+                (0, Some(first_len + SHORT_READ_RETRY_EXTRA))
+            ]
+        );
+    }
+
+    #[test]
+    fn short_read_at_end_of_file_does_not_retry() {
+        // The window was not filled (object ended): retrying cannot help.
+        let data = framed_block(&[1u8]);
+        let len = data.len() as u64;
+        let (fetch, calls) = recording_fetch(data);
+        let error = fetch_and_decode_record(
+            fetch,
+            "test",
+            0,
+            Some((5 << 16) | 3),
+            70_000,
+            &zstd_spec(),
+            &EncodedType::EInt64 { required: true },
+        )
+        .unwrap_err();
+        assert!(is_short_read_error(&error), "{error}");
+        assert_eq!(calls.borrow().len(), 1);
+        assert!(calls.borrow()[0].1.unwrap() > len);
     }
 
     #[test]
