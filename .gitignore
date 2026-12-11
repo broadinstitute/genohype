@@ -13,6 +13,8 @@ target/
 !core/tests/fixtures/tiny-keyed.ht/globals/parts/part-0
 !core/tests/fixtures/tiny-keyed.ht/rows/parts/
 !core/tests/fixtures/tiny-keyed.ht/rows/parts/part-0
+!core/tests/fixtures/tiny-phewas*.mt/**/parts/
+!core/tests/fixtures/tiny-phewas*.mt/**/parts/part-*
 
 # IDE
 .idea/
